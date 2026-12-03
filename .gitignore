@@ -1,0 +1,16 @@
+# Secrets & credentials (NEVER commit)
+clipper/client_secret.json
+clipper/token.json
+clipper/cookies.txt
+*.env
+
+# Runtime state, media & test artifacts
+clipper/work/
+clipper/clips.db
+clipper/clips.db-wal
+clipper/clips.db-shm
+clipper/heavy.lock
+clipper/__pycache__/
+*.pyc
+frame_blur.png
+frame_crop.png

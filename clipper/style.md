@@ -1,0 +1,3 @@
+- Prefer a clear setup and payoff; no clips that need earlier context.
+- Hook: at most 6 words, no clickbait that the clip does not deliver.
+- (Add what you learn from rejected clips here.)
