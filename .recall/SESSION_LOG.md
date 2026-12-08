@@ -23,3 +23,52 @@
 2. For `upload.py` (optional until ready to upload): install `google-api-python-client` and `google-auth-oauthlib`, and save OAuth Desktop credentials to `clipper\client_secret.json`.
 3. Only if recording live streams (`record` + `add-file`): configure `whisper_exe` and `whisper_model` in `clipper\config.json` (VODs use YouTube captions via `subs` and do not need Whisper).
 4. First VOD command to run next (from `clipper/`): `python clipper.py add "<VOD_URL>"` followed by `python clipper.py subs 1`.
+
+## 2026-12-08 — Audit, Hardening Fixes & Tooling Check
+
+### Environment Check
+- `yt-dlp`: Present (`2026.10.26` at `C:\Users\dipan\AppData\Local\Programs\Python\Python312\Scripts\yt-dlp.exe`).
+- `ffmpeg`: Present (`Gyan.FFmpeg` 9.0.2).
+- `python`: Present (`Python 3.12`).
+- `deno`: Not found on `PATH` (needed for YouTube JS extraction in `yt-dlp`).
+- `AutoClip`, `postiz`: Not installed / not present.
+- `clipper/clips.db`: Not created yet.
+
+### Changes Applied
+- Hardened `clipper/clipper.py`:
+  - `yt_dlp_cmd`: resolves `cookies_file` relative to `ROOT` and only passes `--cookies` when the file exists.
+  - Added `--` end-of-options separator before URLs in `cmd_add`, `subs_cmd`, `fetch`, and `cmd_record`.
+  - `subs_cmd`: omits `--sub-langs` when `sub_lang` is `"auto"` instead of passing literal `"auto"` to `yt-dlp`.
+  - `cmd_transcribe`: checks `whisper_exe` and `whisper_model` file existence before running.
+  - `build_prompt`: neutralizes `</transcript` inside caption text.
+  - `ask_gemini` / `cmd_pick`: clean HTTP/URL error handling and JSON `list` validation.
+  - `ass_text`: strips `\r` in addition to `\n`, `\`, `{`, `}`.
+  - `cmd_record`: non-colliding `run_id` calculation.
+  - `cmd_review` / `cmd_replace` / `cmd_resolve`: validates `--at` ISO-8601 UTC format, updates `updated_at`, and handles duplicate `sha256` in `cmd_replace`.
+- Hardened `clipper/upload.py`: added `verify_clip_file()` to skip missing files gracefully instead of crashing.
+- Added regression tests in `clipper/test_clipper.py`.
+- Created missing `.recall/` files (`MEMORY.md`, `DECISIONS.md`, `REJECTED_PATTERNS.md`) and `scripts/` PowerShell wrappers (`bootstrap_windows.ps1`, `run_vod_pipeline.ps1`, `process_live_segment.ps1`).
+
+### Hardware Upgrade & NVENC Enablement (2026-12-08)
+- **Hardware verified:** Intel Core i5-10300H (4C/8T), 16 GB DDR4-2666 dual-channel, 512 GB Gen 3 NVMe SSD, NVIDIA GeForce GTX 1650 4 GB GDDR6 (50W, driver `621.47`).
+- **NVENC:** Verified `h264_nvenc` in FFmpeg 9.0.2; added `has_nvenc()` and `video_encode_args()` to `clipper/clipper.py` with `"encoder": "auto"`, `"nvenc_preset": "p4"`, and `"threads": 6` in `clipper/config.json`.
+- **Tests:** `python test_clipper.py` passed (`ALL CHECKS PASSED`), including `h264_nvenc` render check.
+- **Docs & RECALL MCP:** Updated `GEMINI.md`, `clipper/README.md`, `docs/00-05`, and `.recall/MEMORY.md`; saved project and hardware/architecture memories to `recall` MCP (`project_id: 4b12420a-b618-4737-af78-5ac8042f973b`).
+
+### VOD Pipeline Run — Source 1 (`33JucC6dcRg`) (2026-12-08)
+- Registered `source 1` (`@BBKiVines On Bollywood, Money, SRK, Johnny Sins & Relationships | Bhuvan Bam | FO 70 - Raj Shamani`).
+- Normalized `subs.hi-orig.json3` into `work/src1/transcript.json` (4082 caption lines).
+- Generated `prompt1.txt`..`prompt4.txt`, loaded 6 picks (`clip 1`..`clip 6`) via `--load`, and rendered `clip1.mp4`..`clip6.mp4` with `h264_nvenc`.
+- Awaiting human review before `approve` / `upload.py`.
+
+### VOD Pipeline Run — Source 2 (`R67URvv7W8k`) (2026-12-08)
+- Registered `source 2` (`THE END OF LILYVILLE? 😱| Lilyville Day 98`).
+- Normalized `subs.hi-orig.json3` into `work/src2/transcript.json` (4209 caption lines).
+- Generated `prompt1.txt`..`prompt5.txt`, loaded 6 picks (`clip 7`..`clip 12`) via `--load`, and rendered `clip7.mp4`..`clip12.mp4` with `h264_nvenc`.
+- Awaiting human review before `approve` / `upload.py`.
+
+### Engine Upgrade: Content-Aware Framing & Podcast/Gaming Modes (2026-12-08)
+- Diagnosed static `crop=720:1280:(iw-720)*0.5` root cause across `src1` (two-person podcast cutting both faces) and `src2` (offset talking head + embedded corner webcam cut off).
+- Added `clipper/framing.py` + `clipper/models/face_detection_yunet_2023mar.onnx` (228 KB) while keeping `clipper/clipper.py` stdlib-only.
+- Added `standard`, `podcast`, and `gaming` modes to `clipper/config.json` and `clipper.py render --mode/--webcam/--sync-offset`.
+- Validated visually on real clips (`clip 7` Standard, `clip 1` Podcast, `clip 11` Gaming) and verified via `test_clipper.py` and `test_modes.py`.

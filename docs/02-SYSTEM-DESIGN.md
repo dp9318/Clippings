@@ -84,9 +84,11 @@ SQLite runs in `WAL` mode (`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;`).
    - `Hook` style: Top-center (`Alignment=8`, `MarginV=H//10`), yellow (`&H0000FFFF`), shown for `0.0s` to `min(3.0s, duration)`.
    - `Cap` style: Bottom-third (`Alignment=2`, `MarginV=H//4`), bold white (`&H00FFFFFF`) with 4px black outline.
    - Sanitizes `\`, `{`, `}` characters to prevent ASS override-tag injection.
-3. **FFmpeg Filtergraph (`video_filter`):**
-   - **`crop` mode (Default -- fastest on i3-9100F):** Scales height to `1280`, horizontally crops to `720` using `crop_x` (`0.0` left, `0.5` center, `1.0` right), sets SAR 1:1, and burns in `.ass`.
-   - **`blur` mode (Full-frame preservation):** Splits stream, downscales background to `180x320` (`W//4:H//4`) before `boxblur=6` and upscaling to `720x1280` (keeping blur fast on 4 CPU cores), overlays centered `720px`-wide foreground, and burns in `.ass`.
+3. **FFmpeg Content-Aware Composition (`framing.py` + `render`):**
+   - **Shared Detection & Tracking Engine (`clipper/framing.py`):** Samples frames at `sample_fps` (`4.0 fps`), runs lightweight YuNet (`face_detection_yunet_2023mar.onnx`) via OpenCV, tracks faces with IoU/centroid association, filters static corner avatars, preserves forehead headroom and chin bounds, interpolates detection gaps, and smooths trajectories (deadband + EMA + velocity cap) exported to FFmpeg `sendcmd`.
+   - **`standard` mode (Default):** Dynamic face-aware `9:16` crop tracking the primary speaker. Falls back to static `crop`/`blur` when `content_mode: "static"`.
+   - **`podcast` mode:** Merges fragmented speaker tracks spatially; stacks Speaker 1 (upper half) and Speaker 2 (lower half) with independent aspect-safe crops (`split_ratio: 0.5`), falls back to `standard` when `<= 1` speaker is detected, and ranks `> 2` speakers via visual mouth/motion activity (exposing the no-diarization limitation).
+   - **`gaming` mode:** Keeps gameplay primary (`contain` over blurred canvas or `fill` crop) with a face-aware rounded-corner PiP webcam overlay (`pip_position`, `pip_size`, `pip_radius`, `pip_border_px`/`color`). Supports embedded corner webcams (repositioned via `delogo` without duplication) and separate webcam files with manual or audio-envelope cross-correlation `sync_offset_s`.
 4. **Audio & Container Standards:**
    - Loudness normalization: `loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000`
-   - Video/Audio codecs: `libx264 -preset veryfast -crf 21 -pix_fmt yuv420p -threads 3`, `aac -b:a 128k`, `-movflags +faststart`.
+   - Video/Audio codecs: `encoder: "auto"` uses `h264_nvenc -preset p4 -rc vbr -cq 21 -pix_fmt yuv420p` on GTX 1650 (falling back to `libx264 -preset veryfast -crf 21 -pix_fmt yuv420p -threads 6`), `aac -b:a 128k`, `-movflags +faststart`.

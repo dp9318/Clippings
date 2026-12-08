@@ -1,4 +1,4 @@
-# Low-RAM clipper (Windows, i3-9100F, 8 GB)
+# Clipper (Windows, i5-10300H, 16 GB RAM, GTX 1650 4 GB)
 
 ## Setup (PowerShell)
     winget install Python.Python.3.12
@@ -40,7 +40,11 @@ Look in YouTube Studio, then `resolve <clip> --youtube-id ID` or `resolve <clip>
     ffmpeg -ss 2 -i raw.mp4 -t 45 -vf "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,ass=cap.ass" -af loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000 -c:v libx264 -preset veryfast -crf 21 -threads 3 -pix_fmt yuv420p -c:a aac -movflags +faststart out.mp4
 
 ## config.json
-frame_mode: "crop" (cheap; set crop_x 0 = left, 0.5 = centre, 1 = right) or "blur" (whole frame, more CPU).
+content_mode: "standard" (face-aware dynamic 9:16 crop), "podcast" (stacked two-speaker with single-speaker fallback), "gaming" (gameplay + face-aware webcam PiP), or "static" (legacy fixed crop/blur).
+Override per render: `python clipper.py render --mode podcast`, or `--mode gaming --webcam cam.mp4 --sync-offset auto`.
+frame_mode: "crop" (fastest; set crop_x 0 = left, 0.5 = centre, 1 = right) or "blur" (whole frame; fast with NVENC) when using static fallback.
+encoder: "auto" (uses h264_nvenc on GTX 1650, falls back to libx264), "h264_nvenc", or "libx264".
+threads: 6 (for 4C/8T CPU filters and libx264 fallback).
 
 ## Known limits
 - Live segments are cut independently: a moment spanning two segments is missed.

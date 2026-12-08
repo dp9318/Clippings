@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Single-job clipping pipeline. Standard library only. Run: python clipper.py -h"""
-import argparse, contextlib, hashlib, json, os, shutil, sqlite3, subprocess, sys, urllib.request
+import argparse, contextlib, datetime, functools, hashlib, json, os, shutil, sqlite3, subprocess, sys, urllib.error, urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -49,7 +49,11 @@ def yt_dlp_cmd(*args):
     if CFG.get("cookies_from_browser"):
         cmd += ["--cookies-from-browser", CFG["cookies_from_browser"]]
     elif CFG.get("cookies_file"):
-        cmd += ["--cookies", CFG["cookies_file"]]
+        ck = Path(CFG["cookies_file"])
+        if not ck.is_absolute():
+            ck = ROOT / ck
+        if ck.is_file():
+            cmd += ["--cookies", str(ck)]
     return cmd + list(args)
 
 
@@ -66,7 +70,7 @@ def get_source(con, sid):
 
 # ---------- ingest ----------
 def cmd_add(a):
-    out = run(yt_dlp_cmd("-J", "--no-playlist", a.url), capture_output=True,
+    out = run(yt_dlp_cmd("-J", "--no-playlist", "--", a.url), capture_output=True,
               encoding="utf-8").stdout
     m = json.loads(out)
     key = f"{m['extractor_key']}:{m['id']}"
@@ -137,14 +141,22 @@ def load_transcript(sid):
     return json.loads(p.read_text(encoding="utf-8"))
 
 
+def subs_cmd(d, url):
+    args = ["--no-playlist", "--skip-download", "--write-subs", "--write-auto-subs"]
+    lang = CFG.get("sub_lang", "")
+    if lang and lang != "auto":
+        args += ["--sub-langs", lang]
+    args += ["--sub-format", "json3", "-o", d / "subs", "--", url]
+    return yt_dlp_cmd(*args)
+
+
 def cmd_subs(a):
     with db() as con:
         src = get_source(con, a.source)
     d = src_dir(a.source)
     for old in d.glob("subs*.json3"):
         old.unlink()
-    run(yt_dlp_cmd("--no-playlist", "--skip-download", "--write-subs", "--write-auto-subs",
-                   "--sub-langs", CFG["sub_lang"], "--sub-format", "json3", "-o", d / "subs", src["url"]))
+    run(subs_cmd(d, src["url"]))
     found = sorted(d.glob("subs*.json3"))
     if not found:
         sys.exit("No subtitles. Download audio and use 'transcribe' instead.")
@@ -172,6 +184,8 @@ def cmd_transcribe(a):
     """whisper.cpp on one local file (for example a finished live segment)."""
     if not (CFG["whisper_exe"] and CFG["whisper_model"]):
         sys.exit("Set whisper_exe and whisper_model in config.json")
+    if not Path(CFG["whisper_exe"]).is_file() or not Path(CFG["whisper_model"]).is_file():
+        sys.exit("whisper_exe or whisper_model file not found; check config.json")
     with db() as con:
         media = get_source(con, a.source)["url"]
     if not Path(media).is_file():
@@ -211,7 +225,7 @@ def build_prompt(con, sid, lines):
     style = ROOT / "style.md"
     used = [f"{r['start_s']:.0f}-{r['end_s']:.0f}" for r in
             con.execute("SELECT start_s,end_s FROM clips WHERE source_id=?", (sid,))]
-    body = "\n".join(f"[{s:.1f}-{e:.1f}] {t}" for s, e, t in lines)
+    body = "\n".join(f"[{s:.1f}-{e:.1f}] {t}" for s, e, t in lines).replace("</transcript", "< /transcript")
     return (f"Pick up to 8 self-contained short-form moments, each {CFG['min_len']}-{CFG['max_len']} s.\n"
             "Start on a complete sentence and end after the payoff. Fewer good picks beat many weak ones.\n"
             f"Already used or rejected ranges (seconds): {', '.join(used) or 'none'}\n"
@@ -228,8 +242,13 @@ def ask_gemini(prompt):
             "generationConfig": {"responseMimeType": "application/json"}}
     req = urllib.request.Request(url, json.dumps(body).encode(),
                                  {"Content-Type": "application/json", "x-goog-api-key": key})
-    with urllib.request.urlopen(req, timeout=300) as r:
-        res = json.load(r)
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            res = json.load(r)
+    except urllib.error.HTTPError as ex:
+        sys.exit(f"Gemini API HTTP {ex.code}: {ex.reason}")
+    except urllib.error.URLError as ex:
+        sys.exit(f"Gemini API connection error: {ex.reason}")
     return "".join(p.get("text", "") for p in res["candidates"][0]["content"]["parts"])
 
 
@@ -251,6 +270,8 @@ def cmd_pick(a):
         get_source(con, a.source)
         if a.load:
             picks = json.loads(Path(a.load).read_text(encoding="utf-8-sig"))
+            if not isinstance(picks, list):
+                sys.exit("Expected JSON array of picks")
             for p in picks:
                 print(add_pick(con, a.source, p))
             return
@@ -259,6 +280,8 @@ def cmd_pick(a):
             prompt = build_prompt(con, a.source, part)
         if a.api:
             picks = json.loads(ask_gemini(prompt))
+            if not isinstance(picks, list):
+                sys.exit("Expected JSON array of picks from Gemini")
             with db() as con:
                 for p in picks:
                     print(add_pick(con, a.source, p))
@@ -284,7 +307,7 @@ def fetch(c, src):
                    "--download-sections", f"*{start:.2f}-{c['end_s'] + CFG['pad_s']:.2f}",
                    "--force-keyframes-at-cuts",
                    "--downloader-args", "ffmpeg_o:-c:v libx264 -preset veryfast -crf 18 -c:a aac",
-                   "--merge-output-format", "mp4", "--force-overwrites", "-o", out, src["url"]))
+                   "--merge-output-format", "mp4", "--force-overwrites", "-o", out, "--", src["url"]))
     return out, c["start_s"] - start  # file, offset of the clip inside it
 
 
@@ -294,7 +317,7 @@ def ass_time(t):
 
 
 def ass_text(t):
-    return t.replace("\\", "/").replace("{", "(").replace("}", ")").replace("\n", " ")
+    return t.replace("\\", "/").replace("{", "(").replace("}", ")").replace("\r", " ").replace("\n", " ")
 
 
 def write_ass(path, lines, start, end, hook):
@@ -333,18 +356,72 @@ def video_filter(ass_name):
             f"setsar=1,ass={ass_name}[v]")
 
 
-def render(raw, offset, c, lines):
+@functools.lru_cache(maxsize=1)
+def has_nvenc():
+    """Return True if FFmpeg can encode using NVIDIA h264_nvenc on this GPU."""
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "nullsrc=s=256x256:d=0.1",
+             "-c:v", "h264_nvenc", "-f", "null", "-"],
+            capture_output=True, timeout=10, **LOW)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def video_encode_args():
+    """Select NVENC (GTX 1650) or libx264 CPU encoder args based on config.json."""
+    enc = CFG.get("encoder", "libx264")
+    if enc == "h264_nvenc" or (enc == "auto" and has_nvenc()):
+        return ["-c:v", "h264_nvenc", "-preset", CFG.get("nvenc_preset", "p4"),
+                "-rc", "vbr", "-cq", str(CFG["crf"]), "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-preset", CFG["preset"], "-crf", str(CFG["crf"]),
+            "-pix_fmt", "yuv420p", "-threads", str(CFG["threads"])]
+
+
+def plan_framing(raw, offset, c, ass_name, mode=None, webcam=None, sync_offset=None):
+    """Build a content-aware FFmpeg composition plan via framing.py (keeps clipper.py stdlib-only)."""
+    eff_cfg = json.loads(json.dumps(CFG))
+    if mode:
+        eff_cfg["content_mode"] = mode
+    gcfg = dict(eff_cfg.get("gaming", {}))
+    if webcam is not None:
+        gcfg["webcam_source"] = webcam
+    if sync_offset is not None:
+        gcfg["sync_offset_s"] = sync_offset
+    eff_cfg["gaming"] = gcfg
+
+    eff_mode = str(eff_cfg.get("content_mode", "standard")).lower()
+    helper = ROOT / "framing.py"
+    if eff_mode == "static" or not helper.is_file():
+        return {"filter_complex": video_filter(ass_name), "extra_inputs": [], "notes": []}
+
+    d = src_dir(c["source_id"])
+    plan_path = d / f"plan_{c['id']}.json"
+    dur = max(0.1, float(c["end_s"] - c["start_s"]))
+    run([sys.executable, str(helper),
+         "--input", Path(raw).resolve(), "--offset", f"{offset:.3f}",
+         "--duration", f"{dur:.3f}", "--out-dir", d, "--clip-id", str(c["id"]),
+         "--ass", ass_name, "--config", json.dumps(eff_cfg), "--plan-out", plan_path])
+    return json.loads(plan_path.read_text(encoding="utf-8"))
+
+
+def render(raw, offset, c, lines, mode=None, webcam=None, sync_offset=None):
     d = src_dir(c["source_id"])
     ass, out = d / f"cap{c['id']}.ass", d / f"clip{c['id']}.mp4"
     part = d / f"clip{c['id']}.part.mp4"
     write_ass(ass, lines, c["start_s"], c["end_s"], c["hook"])
+    dur = float(c["end_s"] - c["start_s"])
+    plan = plan_framing(raw, offset, c, ass.name, mode=mode, webcam=webcam, sync_offset=sync_offset)
+    for note in plan.get("notes") or []:
+        print(f"clip {c['id']}: {note}")
+    extra = [arg for inp in (plan.get("extra_inputs") or []) for arg in inp]
     # cwd=d with a bare .ass filename avoids Windows drive-colon escaping in filters
     run(["ffmpeg", "-y", "-v", "error", "-stats", "-ss", f"{offset:.3f}",
-         "-i", Path(raw).resolve(), "-t", f"{c['end_s'] - c['start_s']:.3f}",
-         "-filter_complex", video_filter(ass.name), "-map", "[v]", "-map", "0:a:0?",
+         "-i", Path(raw).resolve(), *extra, "-t", f"{dur:.3f}",
+         "-filter_complex", plan["filter_complex"], "-map", "[v]", "-map", "0:a:0?",
          "-af", "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000",
-         "-c:v", "libx264", "-preset", CFG["preset"], "-crf", CFG["crf"], "-pix_fmt", "yuv420p",
-         "-threads", CFG["threads"], "-c:a", "aac", "-b:a", "128k",
+         *video_encode_args(), "-c:a", "aac", "-b:a", "128k",
          "-movflags", "+faststart", part.name], cwd=d)
     os.replace(part, out)  # a half-written file never carries the final name
     return out
@@ -367,6 +444,9 @@ def cmd_render(a):
             if a.clip and not todo:
                 todo = con.execute("SELECT * FROM clips WHERE id=? AND status IN ('rendered','failed')",
                                    (a.clip,)).fetchall()
+            if a.clip and not todo:
+                print(f"clip {a.clip}: not in renderable status")
+                return
         for c in todo:
             try:
                 with db() as con:
@@ -380,7 +460,12 @@ def cmd_render(a):
                 else:
                     raw, off = fetch(c, src)
                     set_clip(c["id"], status="fetched", raw_path=str(raw))
-                out = render(raw, off, c, load_transcript(src["id"]))
+                out = render(
+                    raw, off, c, load_transcript(src["id"]),
+                    mode=getattr(a, "mode", None),
+                    webcam=getattr(a, "webcam", None),
+                    sync_offset=getattr(a, "sync_offset", None),
+                )
                 set_clip(c["id"], status="rendered", out_path=str(out), sha256=sha256(out), error=None)
                 print(f"clip {c['id']} -> {out}")
             except (subprocess.CalledProcessError, RuntimeError, OSError, sqlite3.IntegrityError) as ex:
@@ -397,9 +482,9 @@ def cmd_record(a):
     d.mkdir(exist_ok=True)
     if shutil.disk_usage(ROOT).free < CFG["min_free_gb"] * 1e9:
         sys.exit("Low disk space.")
-    run_id = len(list(d.glob("segments*.csv"))) + 1  # restarts never overwrite old segments
+    run_id = max((int(p.stem[8:]) for p in d.glob("segments*.csv") if p.stem[8:].isdigit()), default=0) + 1  # restarts never overwrite old segments
     h = CFG["max_height"]
-    yt = subprocess.Popen(yt_dlp_cmd("--no-playlist", "-f", f"b[height<={h}]", "-o", "-", src["url"]),
+    yt = subprocess.Popen(yt_dlp_cmd("--no-playlist", "-f", f"b[height<={h}]", "-o", "-", "--", src["url"]),
                           stdout=subprocess.PIPE)
     ff = subprocess.Popen(["ffmpeg", "-v", "warning", "-i", "pipe:0", "-c", "copy", "-f", "segment",
                            "-segment_time", str(CFG["segment_s"]), "-reset_timestamps", "1",
@@ -433,10 +518,18 @@ def cmd_status(a):
 
 def cmd_review(a):
     new = "approved" if a.cmd == "approve" else "rejected"
+    at = getattr(a, "at", None)
+    if new == "approved" and at:
+        try:
+            dt = datetime.datetime.fromisoformat(at.replace("Z", "+00:00"))
+        except ValueError:
+            sys.exit(f"Invalid --at timestamp (expected ISO-8601 UTC, e.g. 2026-12-10T12:30:00Z): {at}")
+        if dt.tzinfo is None:
+            sys.exit(f"--at timestamp must include UTC 'Z' or timezone offset: {at}")
     allowed = "('rendered')" if new == "approved" else "('picked','fetched','rendered','approved','failed')"
     with db() as con:
-        n = con.execute(f"UPDATE clips SET status=?, publish_at=? WHERE id=? AND status IN {allowed}",
-                        (new, getattr(a, "at", None), a.clip)).rowcount
+        n = con.execute(f"UPDATE clips SET status=?, publish_at=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN {allowed}",
+                        (new, at, a.clip)).rowcount
     print(f"clip {a.clip} {new}" if n else "No change (wrong id or status).")
 
 
@@ -445,9 +538,12 @@ def cmd_replace(a):
     f = Path(a.path).resolve()
     if not f.is_file():
         sys.exit(f"No such file: {f}")
-    with db() as con:
-        n = con.execute("UPDATE clips SET out_path=?, sha256=?, status='rendered' WHERE id=? AND status IN "
-                        "('rendered','approved','failed')", (str(f), sha256(f), a.clip)).rowcount
+    try:
+        with db() as con:
+            n = con.execute("UPDATE clips SET out_path=?, sha256=?, status='rendered', updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN "
+                            "('rendered','approved','failed')", (str(f), sha256(f), a.clip)).rowcount
+    except sqlite3.IntegrityError:
+        sys.exit("Another clip already uses this exact file (duplicate sha256).")
     print(f"clip {a.clip} now uses {f}" if n else "No change (wrong id or status).")
 
 
@@ -455,7 +551,7 @@ def cmd_resolve(a):
     """Settle a stuck upload after checking YouTube Studio."""
     new = ("uploaded", a.youtube_id) if a.youtube_id else ("approved", None)
     with db() as con:
-        n = con.execute("UPDATE clips SET status=?, youtube_id=?, error=NULL WHERE id=? "
+        n = con.execute("UPDATE clips SET status=?, youtube_id=?, error=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=? "
                         "AND status='uploading'", (*new, a.clip)).rowcount
     print(f"clip {a.clip} -> {new[0]}" if n else "No change (clip is not 'uploading').")
 
@@ -476,6 +572,10 @@ def main():
     p = cmd("pick", cmd_pick); p.add_argument("source", type=int)
     p.add_argument("--api", action="store_true"); p.add_argument("--load")
     p = cmd("render", cmd_render); p.add_argument("--clip", type=int)
+    p.add_argument("--mode", choices=["standard", "podcast", "gaming", "static"],
+                   help="Override content_mode from config.json")
+    p.add_argument("--webcam", help="Separate webcam video path for gaming mode")
+    p.add_argument("--sync-offset", help="Webcam sync offset in seconds or 'auto'")
     cmd("record", cmd_record).add_argument("source", type=int)
     cmd("status", cmd_status)
     p = cmd("approve", cmd_review); p.add_argument("clip", type=int)

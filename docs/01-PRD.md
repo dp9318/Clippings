@@ -1,15 +1,15 @@
 # 01 -- Product Requirements Document (PRD)
 
 ## 1. Product Overview
-**Clipper** is a lightweight, deterministic, single-job video clipping and publishing system built for Windows machines with tight compute and memory limits (**Intel Core i3-9100F, 8 GB RAM, GeForce GT 710**). It ingests both **posted video links (VODs)** and **live streams**, identifies self-contained short-form highlights (`15-60s`), renders `9:16` vertical clips (`720x1280`) with burned-in captions and loudness normalization, enforces a mandatory human approval gate, and publishes scheduled private/unlisted clips to YouTube.
+**Clipper** is a lightweight, deterministic, single-job video clipping and publishing system built for Windows laptops (**Intel Core i5-10300H @ 2.50 GHz, 16 GB DDR4-2666 dual-channel RAM, 512 GB Gen 3 NVMe SSD, NVIDIA GeForce GTX 1650 4 GB GDDR6 50W**). It ingests both **posted video links (VODs)** and **live streams**, identifies self-contained short-form highlights (`15-60s`), renders `9:16` vertical clips (`720x1280`) with burned-in captions and loudness normalization, enforces a mandatory human approval gate, and publishes scheduled private/unlisted clips to YouTube.
 
 ## 2. Target Environment & Constraints
 | Constraint | Specification | Engineering Impact |
 | :--- | :--- | :--- |
-| **Processor** | Intel Core i3-9100F (4C/4T, no iGPU) | CPU-only `libx264 -preset veryfast` (`threads: 3`) at `BELOW_NORMAL_PRIORITY_CLASS` so Windows remains responsive. |
-| **Memory** | 8 GB System RAM | Zero Docker Desktop, zero local LLMs, zero background workers. Standard-library Python (`clipper.py`) + sequential execution enforced via `heavy.lock`. |
-| **Graphics** | NVIDIA GeForce GT 710 | Completely bypassed for video encoding and AI inference. |
-| **Storage** | Local NTFS drive (`min_free_gb: 10`) | Targeted section downloads (`yt-dlp --download-sections`) instead of downloading multi-hour raw VODs. |
+| **Processor** | Intel Core i5-10300H @ 2.50 GHz (4C/8T) | `threads: 6` for FFmpeg filters / `whisper.cpp` / `libx264` fallback at `BELOW_NORMAL_PRIORITY_CLASS`, leaving 2 threads for Windows & IDE. |
+| **Memory** | 16 GB DDR4-2666 Dual Channel | Zero Docker Desktop, zero local LLMs, zero background workers. Standard-library Python (`clipper.py`) + sequential execution enforced via `heavy.lock`; comfortable headroom for `ggml-small.en.bin` / `ggml-medium.en.bin` Whisper models. |
+| **Graphics** | NVIDIA GeForce GTX 1650 4 GB GDDR6 (50W) | Hardware-accelerated `h264_nvenc -preset p4 -rc vbr -cq 21` (`encoder: "auto"`) with automatic `libx264` fallback. |
+| **Storage** | 512 GB Gen 3 NVMe SSD (`min_free_gb: 10`) | Fast sequential I/O for `.ts` live segments and targeted section downloads (`yt-dlp --download-sections`). |
 
 ## 3. Core User Stories
 - **US-01 (VOD Ingestion & Clipping):** As a creator, I can register a posted video URL, extract its transcript, select high-retention 15-60s moments via Antigravity or Gemini API, and render vertical `9:16` clips without downloading the entire source video.

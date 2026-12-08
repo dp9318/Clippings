@@ -3,6 +3,7 @@
 pip install google-api-python-client google-auth-oauthlib
 Put your OAuth 'Desktop app' client file next to this script as client_secret.json."""
 import sys
+from pathlib import Path
 from clipper import CFG, ROOT, db, set_clip, sha256
 
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
@@ -32,6 +33,18 @@ def claim(cid):
                            "AND youtube_id IS NULL", (cid,)).rowcount == 1
 
 
+def verify_clip_file(c):
+    """Return True if the clip's output file exists and matches its recorded sha256."""
+    p = c["out_path"]
+    if not p or not Path(p).is_file():
+        print(f"clip {c['id']}: file missing ({p}), skipped (run: clipper.py replace)")
+        return False
+    if sha256(p) != c["sha256"]:
+        print(f"clip {c['id']}: file changed since render, skipped (run: clipper.py replace)")
+        return False
+    return True
+
+
 def main():
     from googleapiclient.http import MediaFileUpload
     with db() as con:
@@ -44,8 +57,7 @@ def main():
         return print("Nothing approved.")
     yt = service()
     for c in todo:
-        if sha256(c["out_path"]) != c["sha256"]:
-            print(f"clip {c['id']}: file changed since render, skipped (run: clipper.py replace)")
+        if not verify_clip_file(c):
             continue
         if not claim(c["id"]):
             continue

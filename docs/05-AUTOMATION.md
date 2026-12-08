@@ -1,7 +1,7 @@
 # 05 -- Automation & Scheduling Strategy
 
-## 1. Automation Philosophy on 8 GB RAM
-On an **i3-9100F with 8 GB RAM**, unthrottled background daemons cause disk thrashing when FFmpeg and Antigravity IDE run simultaneously. Therefore, automation follows a **Semi-Automated Batch + Scheduled Publish** model:
+## 1. Automation Philosophy on i5-10300H + 16 GB RAM + GTX 1650
+With **16 GB dual-channel RAM, a 512 GB Gen 3 NVMe SSD, and GTX 1650 NVENC**, rendering is GPU-accelerated (`h264_nvenc`) and disk/memory bottlenecks are greatly reduced. Automation still follows a **Semi-Automated Batch + Scheduled Publish** model behind `heavy.lock`:
 - **Automated:** Metadata ingestion, subtitle extraction, chunked prompt generation, sequential `yt-dlp` section fetching, `FFmpeg` rendering, SHA-256 verification, and YouTube scheduled release (`publishAt`).
 - **Human-Gated:** Final clip approval (`approve`) and OpenShot overrides (`replace`), ensuring zero copyright strikes, broken crops, or low-quality shorts ever publish automatically.
 
