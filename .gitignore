@@ -14,3 +14,6 @@ clipper/__pycache__/
 *.pyc
 frame_blur.png
 frame_crop.png
+
+# all the clips and media
+clips/

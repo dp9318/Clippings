@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Single-job clipping pipeline. Standard library only. Run: python clipper.py -h"""
-import argparse, contextlib, datetime, functools, hashlib, json, os, shutil, sqlite3, subprocess, sys, urllib.error, urllib.request
+import argparse, contextlib, datetime, functools, hashlib, json, os, re, shutil, sqlite3, subprocess, sys, urllib.error, urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -418,6 +418,12 @@ def ass_text(t):
     return t.replace("\\", "/").replace("{", "(").replace("}", ")").replace("\r", " ").replace("\n", " ")
 
 
+def _clean_caption_text(t):
+    """Strip YouTube auto-caption speaker markers (>>) and sound tags ([laughter], [music])."""
+    cleaned = re.sub(r">>+|\[\s*[^\]]*\s*\]", "", str(t or ""))
+    return " ".join(cleaned.split()).strip()
+
+
 def _chunk_words(words, max_words=4, max_gap=0.6, max_dur=2.2):
     chunks_out = []
     for s, e, w in words:
@@ -486,8 +492,9 @@ Format: Layer, Start, End, Style, Text
         clean_w = []
         for s, e, t in sorted(word_spans, key=lambda x: x[0]):
             s_c, e_c = max(0.0, float(s)), max(0.0, float(e))
-            if e_c - s_c > 0.02 and str(t).strip():
-                clean_w.append([s_c, e_c, ass_text(str(t).strip())])
+            tok_clean = _clean_caption_text(t)
+            if e_c - s_c > 0.02 and tok_clean:
+                clean_w.append([s_c, e_c, ass_text(tok_clean)])
         for i in range(len(clean_w) - 1):
             if clean_w[i + 1][0] > clean_w[i][0]:
                 clean_w[i][1] = min(clean_w[i][1], clean_w[i + 1][0])
@@ -505,10 +512,11 @@ Format: Layer, Start, End, Style, Text
     else:
         for s, e, t in lines:
             s, e = max(s, start), min(e, end)
-            if e - s > 0.05:
+            line_clean = _clean_caption_text(t)
+            if e - s > 0.05 and line_clean:
                 rs, re_ = s - start, e - start
                 st = style_at((rs + re_) * 0.5)
-                ev.append(f"Dialogue: 0,{ass_time(rs)},{ass_time(re_)},{st},{ass_text(t)}")
+                ev.append(f"Dialogue: 0,{ass_time(rs)},{ass_time(re_)},{st},{ass_text(line_clean)}")
     path.write_text(head + "\n".join(ev) + "\n", encoding="utf-8")
 
 

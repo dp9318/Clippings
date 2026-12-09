@@ -27,3 +27,11 @@
 - Added `podcast` letterbox config keys (`clipper/config.json`), `--content-ratio` CLI flag, `CapLetterbox` ASS style in the bottom black bar, and `content_ratio` + `letterbox_ratios_used` telemetry in `clipper/clipper.py`.
 - Added unit and pixel-level FFmpeg black-bar verification tests in `clipper/test_modes.py` (`test_adaptive_letterbox_and_black_bars`) and `clipper/test_editor.py` (`test_letterbox_ass_styles`).
 - Verified sequentially (100% pass): `test_modes.py` (`ALL MODE TESTS PASSED`), `test_editor.py` (`ALL EDITOR TESTS PASSED`), `test_clipper.py` (`ALL CHECKS PASSED`), `test_signals.py` (`ALL SIGNAL TESTS PASSED`).
+
+
+
+### IRL Dating Show Clips — Source 14 (`D6nKwciO6QM`, Blind Dating 7 Girls from Shortest to Tallest) (2026-12-10)
+- Inspected reference Short (`NRSC0mR_Aas`) frames: 2:1 horizontal letterbox centered in 9:16 with top hook card and clean white subtitles in the bottom black bar.
+- Added `_clean_caption_text()` in `clipper/clipper.py` to strip `>>` speaker markers and `[laughter]`/`[music]` bracket tags from ASS subtitles; verified with `test_clipper.py` (`ALL CHECKS PASSED`).
+- Registered `source 14`, downloaded `subs.en.json3` (3285 lines), picked and rendered 8 clips (`clip 27`..`clip 34`) with `--mode podcast --content-ratio 2:1`.
+- Exported all 8 clips + platform-ready captions (`Cast tagged in caption` + native creator handles) to `clips/IRL-dating-clips/`. Awaiting human review before `approve` / `upload.py`.
