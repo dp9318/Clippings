@@ -35,11 +35,11 @@ def make_video(path: Path, dur: float = 4.0, w: int = 1280, h: int = 720, beep_a
     subprocess.run(cmd, check=True)
 
 
-def check_output_mp4(mp4: Path, expected_dur: float):
+def check_output_mp4(mp4: Path, expected_dur: float, expected_size: tuple[int, int] = (720, 1280)):
     m = probe(mp4)
     v = next(s for s in m["streams"] if s["codec_type"] == "video")
     a = next(s for s in m["streams"] if s["codec_type"] == "audio")
-    assert (v["width"], v["height"]) == (720, 1280), f"bad size: {v}"
+    assert (v["width"], v["height"]) == expected_size, f"bad size: {v} vs {expected_size}"
     assert v.get("sample_aspect_ratio") in ("1:1", None), f"bad SAR: {v}"
     assert a["codec_type"] == "audio"
     dur = float(m["format"]["duration"])
@@ -134,7 +134,7 @@ def test_podcast_modes_and_render(tmp: Path):
     )
     assert plan_1["mode_used"] == "podcast_single_fallback"
 
-    # 3. >2 co-occurring speakers -> active-speaker ranking + limitation note
+    # 3. >2 co-occurring speakers -> active-speaker ranking + limitation note (when letterbox disabled)
     samples_3 = [
         [
             f.FaceObs(t=i * 0.25, x=140, y=150, w=110, h=140, score=0.9, activity=4.0),
@@ -143,11 +143,96 @@ def test_podcast_modes_and_render(tmp: Path):
         ]
         for i in range(16)
     ]
+    cfg_no_lb = json.loads(json.dumps(CFG))
+    cfg_no_lb["podcast"]["letterbox_enabled"] = False
     plan_3 = f.plan_podcast(
-        vid, 0.0, 4.0, tmp, 22, CFG, "cap22.ass", samples=(1280, 720, 30.0, samples_3)
+        vid, 0.0, 4.0, tmp, 22, cfg_no_lb, "cap22.ass", samples=(1280, 720, 30.0, samples_3)
     )
     assert plan_3["mode_used"] == "podcast_stacked"
     assert any("no multi-mic audio diarization" in n for n in plan_3["notes"])
+
+    # 4. Multi-scene dynamic switching (split -> single -> short 0.5s blip absorbed -> split)
+    vid_dyn = tmp / "pod_dyn.mp4"
+    make_video(vid_dyn, 6.0)
+    samples_dyn = []
+    for i in range(24):  # 6.0s at 4 fps
+        t = i * 0.25
+        if i < 8 or i >= 16:
+            # 2 speakers, with a brief 0.5s single-frame detector dropout at i=18..19
+            obs = [f.FaceObs(t=t, x=240, y=140, w=140, h=180, score=0.92)]
+            if i not in (18, 19):
+                obs.append(f.FaceObs(t=t, x=880, y=150, w=140, h=180, score=0.91))
+            samples_dyn.append(obs)
+        else:
+            # Cut to 1 speaker for 2.0s (i=8..15)
+            samples_dyn.append([f.FaceObs(t=t, x=560, y=150, w=150, h=190, score=0.93)])
+    plan_dyn = f.plan_podcast(
+        vid_dyn, 0.0, 6.0, tmp, 23, CFG, "cap23.ass", samples=(1280, 720, 30.0, samples_dyn, [8, 16])
+    )
+    assert plan_dyn["mode_used"] == "podcast_dynamic"
+    assert len(plan_dyn["scenes"]) == 3  # split -> single -> split (hysteresis absorbed i=18..19)
+    c.write_ass(tmp / "cap23.ass", [[0.2, 5.5, "Dynamic podcast scene switch"]], 0.0, 6.0, "Dynamic Pod")
+    out_dyn = tmp / "out_pod_dyn.mp4"
+    c.run([
+        "ffmpeg", "-y", "-v", "error", "-i", vid_dyn, "-t", "6.0",
+        "-filter_complex", plan_dyn["filter_complex"], "-map", "[v]", "-map", "0:a:0?",
+        "-af", "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000",
+        *c.video_encode_args(), "-c:a", "aac", str(out_dyn),
+    ], cwd=tmp)
+    check_output_mp4(out_dyn, 6.0)
+
+    # 5. Liveness filter rejects static PiP photo (has landmarks, zero activity/jitter) while keeping live speaker
+    samples_pip_photo = []
+    for i in range(16):
+        t = i * 0.25
+        live_ob = f.FaceObs(
+            t=t, x=280 + (i % 3) * 3, y=140, w=140, h=180, score=0.92,
+            nose_x=350 + (i % 4) * 2.0, eye_mid_x=348 + (i % 3) * 1.5, eye_y=200 + (i % 2) * 1.5, mouth_y=275.0,
+            activity=4.2,
+        )
+        photo_ob = f.FaceObs(
+            t=t, x=900, y=160, w=120, h=150, score=0.90,
+            nose_x=960.0, eye_mid_x=960.0, eye_y=210.0, mouth_y=270.0,
+            activity=0.05,
+        )
+        samples_pip_photo.append([live_ob, photo_ob])
+    plan_photo = f.plan_podcast(
+        vid, 0.0, 4.0, tmp, 24, CFG, "cap24.ass", samples=(1280, 720, 30.0, samples_pip_photo)
+    )
+    assert plan_photo["mode_used"] == "podcast_single_fallback", f"static PiP should be rejected: {plan_photo}"
+    assert plan_photo["faces_tracked"] == 1
+    assert plan_photo["locked_frame"] is True
+
+    # 6. podcast.lock_frame=true emits locked wider crop per scene with zero mid-scene sendcmd pan drift
+    cmd_std_lines = [ln for ln in (tmp / "cmd_24_std.txt").read_text(encoding="ascii").splitlines() if ln.strip()]
+    assert len(cmd_std_lines) == 1, f"expected 1 locked crop command (no pan drift), got {cmd_std_lines}"
+
+    samples_pan = [
+        [
+            f.FaceObs(t=i * 0.25, x=100 + i * 14, y=140, w=95, h=120, score=0.92, activity=3.0),
+            f.FaceObs(t=i * 0.25, x=900, y=150, w=95, h=120, score=0.91, activity=2.5),
+        ]
+        for i in range(16)
+    ]
+    w_cfg = json.loads(json.dumps(CFG))
+    w_cfg["podcast"]["lock_frame"] = True
+    w_cfg["podcast"]["wide_frame_scale"] = 1.4
+    u_cfg = json.loads(json.dumps(CFG))
+    u_cfg["podcast"]["lock_frame"] = False
+    plan_locked = f.plan_podcast(
+        vid, 0.0, 4.0, tmp, 25, w_cfg, "cap25.ass", samples=(1280, 720, 30.0, samples_pan)
+    )
+    plan_unlocked = f.plan_podcast(
+        vid, 0.0, 4.0, tmp, 26, u_cfg, "cap26.ass", samples=(1280, 720, 30.0, samples_pan)
+    )
+    assert plan_locked["locked_frame"] is True and plan_unlocked["locked_frame"] is False
+    cmd_p1_locked = [ln for ln in (tmp / "cmd_25_pod1.txt").read_text(encoding="ascii").splitlines() if ln.strip()]
+    cmd_p1_unlocked = [ln for ln in (tmp / "cmd_26_pod1.txt").read_text(encoding="ascii").splitlines() if ln.strip()]
+    assert len(cmd_p1_locked) == 1
+    assert len(cmd_p1_unlocked) > 1
+    w_locked = int(cmd_p1_locked[0].split(" w ")[1].split(",")[0])
+    w_unlocked = int(cmd_p1_unlocked[0].split(" w ")[1].split(",")[0])
+    assert w_locked > w_unlocked, f"expected wide_frame_scale crop {w_locked} > {w_unlocked}"
 
 
 def test_gaming_modes_sync_and_render(tmp: Path):
@@ -163,6 +248,7 @@ def test_gaming_modes_sync_and_render(tmp: Path):
     # Render separate webcam with custom PiP position/size + auto sync + rounded border + subtitles
     gcfg = json.loads(json.dumps(CFG))
     gcfg["content_mode"] = "gaming"
+    gcfg["gaming"]["layout"] = "pip"
     gcfg["gaming"]["webcam_source"] = str(wb)
     gcfg["gaming"]["sync_offset_s"] = "auto"
     gcfg["gaming"]["pip_position"] = "bottom-left"
@@ -182,13 +268,142 @@ def test_gaming_modes_sync_and_render(tmp: Path):
     ], cwd=tmp)
     check_output_mp4(out_g, 4.0)
 
+    # Test split_1_3 (1/3 facecam + 2/3 gameplay) across 9:16 (1080x1920), 4:5 (1080x1350), 1:1 (1080x1080)
+    expected_splits = {
+        "9:16": ((1080, 1920), [640, 1280]),
+        "4:5": ((1080, 1350), [450, 900]),
+        "1:1": ((1080, 1080), [360, 720]),
+    }
+    for idx, (ratio, (dims, splits)) in enumerate(expected_splits.items(), start=32):
+        assert f.resolve_output_dims(CFG, ratio, explicit=True) == dims
+        rcfg = json.loads(json.dumps(CFG))
+        rcfg["content_mode"] = "gaming"
+        rcfg["out_width"], rcfg["out_height"] = dims
+        rcfg["aspect_ratio"] = ratio
+        rcfg["gaming"]["layout"] = "split_1_3"
+        rcfg["gaming"]["webcam_box"] = [960, 0, 320, 240]
+        plan_r = f.plan_gaming(gp, 0.0, 4.0, tmp, idx, rcfg, f"cap{idx}.ass")
+        assert plan_r["mode_used"] == "gaming_split_1_3_embedded"
+        assert plan_r["split_heights"] == splits
+        assert plan_r["ass_layout"] == "gaming_split_1_3"
+        if ratio in ("4:5", "1:1"):
+            c.write_ass(tmp / f"cap{idx}.ass", [[0.2, 3.5, f"Gaming {ratio} check"]], 0.0, 4.0, "Hook", *dims, "gaming_split_1_3")
+            out_r = tmp / f"out_gaming_{idx}.mp4"
+            c.run([
+                "ffmpeg", "-y", "-v", "error", "-i", gp, "-t", "4.0",
+                "-filter_complex", plan_r["filter_complex"], "-map", "[v]", "-map", "0:a:0?",
+                "-af", "loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000",
+                *c.video_encode_args(), "-c:a", "aac", str(out_r),
+            ], cwd=tmp)
+            check_output_mp4(out_r, 4.0, expected_size=dims)
+
     # Also validate CLI static fallback mode still works
     gcfg_emb = json.loads(json.dumps(CFG))
     gcfg_emb["content_mode"] = "gaming"
+    gcfg_emb["gaming"]["layout"] = "pip"
     gcfg_emb["gaming"]["pip_position"] = "top-left"
     gcfg_emb["gaming"]["pip_size"] = 0.25
     plan_emb = f.plan_gaming(gp, 0.0, 4.0, tmp, 31, gcfg_emb, "cap31.ass")
     assert plan_emb["mode_requested"] == "gaming"
+
+
+def test_adaptive_letterbox_and_black_bars(tmp: Path):
+    import cv2
+
+    vid_lb = tmp / "pod_lb.mp4"
+    make_video(vid_lb, 4.0)
+
+    # 1. 3-person wide scene automatically selects 2:1 or 4:3 with pad=...:color=black and even dims
+    samples_3 = [
+        [
+            f.FaceObs(t=i * 0.25, x=120, y=150, w=120, h=150, score=0.9, activity=3.5),
+            f.FaceObs(t=i * 0.25, x=560, y=150, w=120, h=150, score=0.9, activity=2.0),
+            f.FaceObs(t=i * 0.25, x=1000, y=150, w=120, h=150, score=0.9, activity=3.8),
+        ]
+        for i in range(16)
+    ]
+    plan_3_lb = f.plan_podcast(
+        vid_lb, 0.0, 4.0, tmp, 40, CFG, "cap40.ass", samples=(1280, 720, 30.0, samples_3)
+    )
+    assert plan_3_lb["mode_used"] == "podcast_letterbox", f"got {plan_3_lb['mode_used']}"
+    assert plan_3_lb["letterbox_ratios_used"][0] in ("2:1", "4:3")
+    W, H = plan_3_lb["out_width"], plan_3_lb["out_height"]
+    assert f"pad={W}:{H}:" in plan_3_lb["filter_complex"]
+    assert ":color=black" in plan_3_lb["filter_complex"]
+    lb_h = int(plan_3_lb["letterbox_content_h"])
+    assert lb_h % 2 == 0 and lb_h < H
+
+    # 2. Forced 5:4 on 1-person shot (and wide 1-person auto trigger)
+    samples_1_wide = [
+        [f.FaceObs(t=i * 0.25, x=480, y=120, w=320, h=360, score=0.92, activity=3.0)]
+        for i in range(16)
+    ]
+    cfg_5_4 = json.loads(json.dumps(CFG))
+    cfg_5_4["podcast"]["content_ratio"] = "5:4"
+    plan_5_4 = f.plan_podcast(
+        vid_lb, 0.0, 4.0, tmp, 41, cfg_5_4, "cap41.ass", samples=(1280, 720, 30.0, samples_1_wide)
+    )
+    assert plan_5_4["mode_used"] == "podcast_letterbox"
+    assert plan_5_4["letterbox_ratios_used"] == ["5:4"]
+    assert plan_5_4["letterbox_content_h"] == f.even(round(W / 1.25))
+
+    plan_1_auto = f.plan_podcast(
+        vid_lb, 0.0, 4.0, tmp, 42, CFG, "cap42.ass", samples=(1280, 720, 30.0, samples_1_wide)
+    )
+    assert plan_1_auto["mode_used"] == "podcast_letterbox"
+
+    # 3. Mixed-scene clip (letterbox:2:1 -> single) uses overlay=0:0:enable='between(t,...)'
+    samples_mix = []
+    for i in range(16):
+        t = i * 0.25
+        if i < 8:
+            samples_mix.append([
+                f.FaceObs(t=t, x=120, y=150, w=120, h=150, score=0.9, activity=3.5),
+                f.FaceObs(t=t, x=560, y=150, w=120, h=150, score=0.9, activity=2.0),
+                f.FaceObs(t=t, x=1000, y=150, w=120, h=150, score=0.9, activity=3.8),
+            ])
+        else:
+            samples_mix.append([
+                f.FaceObs(t=t, x=560, y=150, w=140, h=180, score=0.92, activity=3.2),
+            ])
+    plan_mix = f.plan_podcast(
+        vid_lb, 0.0, 4.0, tmp, 43, CFG, "cap43.ass", samples=(1280, 720, 30.0, samples_mix)
+    )
+    assert plan_mix["mode_used"] == "podcast_dynamic"
+    assert "overlay=0:0:enable='between(t," in plan_mix["filter_complex"]
+    layouts = [sc["layout"] for sc in plan_mix["scenes"]]
+    assert any(l.startswith("letterbox:") for l in layouts) and "single" in layouts
+
+    # 4. Real FFmpeg render of 2:1 letterbox: verify top/bottom border pixels are pure black (0,0,0)
+    c.write_ass(
+        tmp / "cap40.ass",
+        [[0.2, 3.5, "Black bar letterbox check"]],
+        0.0, 4.0, "",
+        out_w=W, out_h=H,
+        layout=plan_3_lb["ass_layout"],
+        scene_timeline=plan_3_lb["scenes"],
+        include_hook=False,
+        letterbox_content_h=plan_3_lb["letterbox_content_h"],
+    )
+    out_lb = tmp / "out_letterbox.mp4"
+    c.run([
+        "ffmpeg", "-y", "-v", "error", "-i", vid_lb, "-t", "2.0",
+        "-filter_complex", plan_3_lb["filter_complex"], "-map", "[v]", "-map", "0:a:0?",
+        *c.video_encode_args(), "-c:a", "aac", str(out_lb),
+    ], cwd=tmp)
+    check_output_mp4(out_lb, 2.0)
+
+    cap = cv2.VideoCapture(str(out_lb))
+    ok, frame = cap.read()
+    cap.release()
+    assert ok and frame is not None
+    # Top and bottom black bars must be pure black (<= 4 for yuv420p)
+    top_px = frame[40, W // 2]
+    bot_px = frame[H - 40, W // 2]
+    mid_region = frame[H // 2 - 60:H // 2 + 60, W // 4:(3 * W) // 4]
+    assert int(top_px.max()) <= 4, f"top letterbox bar not black: {top_px}"
+    assert int(bot_px.max()) <= 4, f"bottom letterbox bar not black: {bot_px}"
+    assert int(mid_region.max()) > 30, f"center content band appears empty/black: max={mid_region.max()}"
 
 
 def main():
@@ -197,6 +412,7 @@ def main():
         test_standard_trajectories_and_render(tmp)
         test_podcast_modes_and_render(tmp)
         test_gaming_modes_sync_and_render(tmp)
+        test_adaptive_letterbox_and_black_bars(tmp)
         print("ALL MODE TESTS PASSED")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

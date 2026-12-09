@@ -1,3 +1,5 @@
 - Prefer a clear setup and payoff; no clips that need earlier context.
 - Hook: at most 6 words, no clickbait that the clip does not deliver.
+- Podcast Shocked-Host Hook: prioritize jaw-drop reveals, host disbelief, sudden interruptions, and `[SHOCK_BURST]` / gasp reactions.
+- Gaming Reaction Hook: prioritize `[AUDIO_PEAK]` spikes and snap clip start so the reaction hook hits within the first 2-3 seconds.
 - (Add what you learn from rejected clips here.)

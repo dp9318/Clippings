@@ -26,6 +26,11 @@ CREATE TABLE IF NOT EXISTS clips (
   sha256      TEXT UNIQUE,
   publish_at  TEXT,
   youtube_id  TEXT UNIQUE,
+  mode        TEXT,
+  aspect_ratio TEXT DEFAULT '9:16',
+  features_json TEXT,
+  scorer_version TEXT,
+  reject_reason TEXT,
   error       TEXT,
   updated_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE (source_id, start_s, end_s)
